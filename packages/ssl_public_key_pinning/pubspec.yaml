@@ -1,8 +1,8 @@
 name: ssl_public_key_pinning
 description: >-
-  SSL/TLS certificate pinning that pins the SPKI public key, so pins survive
-  certificate renewal. Works with Dio, http, or HttpClient. Fail-closed, with
-  backup pins.
+  SSL/TLS pinning in pure Dart: pin the server's SPKI public key or the CA
+  that issues its certificates. Works with Dio, http, or HttpClient.
+  Fail-closed.
 version: 0.1.0
 repository: https://github.com/ahmed-tarek-salem/ssl_public_key_pinning
 topics: [ssl-pinning, certificate-pinning, security, tls, network]

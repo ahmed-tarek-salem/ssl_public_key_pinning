@@ -23,8 +23,9 @@ const _sensitiveHeaders = {
 };
 
 /// A routing [HttpClientAdapter]: requests to pinned hosts go through a
-/// pin-enforcing channel (checked during the TLS handshake, fail-closed),
-/// everything else through [innerAdapter] with normal CA validation.
+/// pin-enforcing channel (key pins and CA pins, both checked before any
+/// request byte is sent, fail-closed), everything else through
+/// [innerAdapter] with normal CA validation.
 ///
 /// Redirects are resolved inside this adapter so every hop is re-routed -
 /// a redirect can never move a request across the pin boundary unchecked.
@@ -45,18 +46,41 @@ class PublicKeyPinningAdapter implements HttpClientAdapter {
       configurePinnedClient?.call(client);
       return client;
     });
-    return PublicKeyPinningAdapter._(
-        pinning, innerAdapter ?? IOHttpClientAdapter(), pinned);
+    return PublicKeyPinningAdapter._(pinning,
+        innerAdapter ?? IOHttpClientAdapter(), pinned, configurePinnedClient);
   }
 
-  PublicKeyPinningAdapter._(this._pinning, this._inner, this._pinned);
+  PublicKeyPinningAdapter._(
+      this._pinning, this._inner, this._pinned, this._configure);
 
   final PublicKeyPinning _pinning;
   final HttpClientAdapter _inner;
   final IOHttpClientAdapter _pinned;
+  final void Function(HttpClient)? _configure;
+  final Map<String, IOHttpClientAdapter> _caChannels = {};
 
-  bool _usesPinnedChannel(Uri url) =>
-      url.scheme == 'https' && _pinning.isPinned(url.host);
+  // The pin-enforcing adapter for a hop to [url], or null for [_inner].
+  // A pinned host is never reached in cleartext: that would be the same
+  // server with no pin check at all.
+  HttpClientAdapter? _pinnedChannelFor(RequestOptions options, Uri url) {
+    if (!_pinning.isPinned(url.host)) return null;
+    if (url.scheme != 'https') {
+      throw DioException(
+        requestOptions: options,
+        type: DioExceptionType.badCertificate,
+        error: PublicKeyPinningException(url.host,
+            reason: 'refusing ${url.scheme} to a pinned host'),
+      );
+    }
+    if (!_pinning.isCaPinned(url.host)) return _pinned;
+    return _caChannels.putIfAbsent(
+        _channelKey(url.host),
+        () => IOHttpClientAdapter(createHttpClient: () {
+              final client = _pinning.createCaPinnedHttpClient(url.host);
+              _configure?.call(client);
+              return client;
+            }));
+  }
 
   @override
   Future<ResponseBody> fetch(
@@ -112,10 +136,11 @@ class PublicKeyPinningAdapter implements HttpClientAdapter {
         });
       }
 
-      final pinnedHop = _usesPinnedChannel(url);
+      final pinnedChannel = _pinnedChannelFor(options, url);
+      final pinnedHop = pinnedChannel != null;
       ResponseBody response;
       try {
-        response = await (pinnedHop ? _pinned : _inner).fetch(
+        response = await (pinnedChannel ?? _inner).fetch(
           hopOptions,
           body,
           cancelFuture,
@@ -179,6 +204,12 @@ class PublicKeyPinningAdapter implements HttpClientAdapter {
     }
   }
 
+  // One channel per host, however it is spelled.
+  static String _channelKey(String host) {
+    final lower = host.toLowerCase();
+    return lower.endsWith('.') ? lower.substring(0, lower.length - 1) : lower;
+  }
+
   Uri _resolveRedirect(RequestOptions options, Uri from, String location) {
     final Uri next;
     try {
@@ -204,6 +235,9 @@ class PublicKeyPinningAdapter implements HttpClientAdapter {
   @override
   void close({bool force = false}) {
     _pinned.close(force: force);
+    for (final channel in _caChannels.values) {
+      channel.close(force: force);
+    }
     _inner.close(force: force);
   }
 }

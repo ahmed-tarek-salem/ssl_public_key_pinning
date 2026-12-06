@@ -1,7 +1,7 @@
 name: ssl_public_key_pinning_dio
 description: >-
-  Dio binding for ssl_public_key_pinning: SSL/TLS certificate pinning of the SPKI
-  public key via a routing HttpClientAdapter. Fail-closed, with backup pins.
+  Dio binding for ssl_public_key_pinning: SSL/TLS pinning by SPKI public
+  key or by CA via a routing HttpClientAdapter. Fail-closed, with backup pins.
 version: 0.1.0
 repository: https://github.com/ahmed-tarek-salem/ssl_public_key_pinning
 topics: [ssl-pinning, certificate-pinning, security, tls, network]

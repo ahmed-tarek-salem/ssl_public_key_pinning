@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
+import 'der.dart';
 import 'exceptions.dart';
 
 // --- DER in ten lines --------------------------------------------------
@@ -33,67 +34,41 @@ const _tagInteger = 0x02;
 /// present in v2/v3 certificates and absent in v1.
 const _tagVersion = 0xa0;
 
-class _Tlv {
-  _Tlv(this.tag, this.headerStart, this.contentStart, this.contentLength);
+/// The TBSCertificate fields this package reads. Internal.
+class TbsFields {
+  TbsFields(this.version, this.issuer, this.subject, this.spki, this.tail);
 
-  final int tag;
-  final int headerStart;
-  final int contentStart;
-  final int contentLength;
+  /// 0 for v1, 1 for v2, 2 for v3; null when the `[0]` field is malformed.
+  final int? version;
 
-  int get end => contentStart + contentLength;
+  /// Complete DER (header + content) of the issuer and subject names.
+  final Uint8List issuer;
+  final Uint8List subject;
+
+  /// Complete DER of the subjectPublicKeyInfo.
+  final Uint8List spki;
+
+  /// The TBSCertificate bytes after the SPKI: optional unique IDs and, in
+  /// v3, the `[3]` extensions. Not validated here.
+  final Uint8List tail;
 }
 
-_Tlv _readTlv(Uint8List der, int offset) {
-  if (offset < 0 || offset + 2 > der.length) {
-    throw SpkiParseException('unexpected end of DER at offset $offset');
-  }
-  final tag = der[offset];
-  var pos = offset + 1;
-  final first = der[pos++];
-  int length;
-  if (first < 0x80) {
-    length = first;
-  } else if (first == 0x80) {
-    throw SpkiParseException('indefinite length is illegal in DER');
-  } else {
-    final numBytes = first & 0x7f;
-    if (numBytes > 4) {
-      throw SpkiParseException('unsupported length-of-length $numBytes');
-    }
-    if (pos + numBytes > der.length) {
-      throw SpkiParseException('truncated long-form length');
-    }
-    length = 0;
-    for (var i = 0; i < numBytes; i++) {
-      length = (length << 8) | der[pos++];
-    }
-  }
-  if (pos + length > der.length) {
-    throw SpkiParseException('TLV content overruns buffer');
-  }
-  return _Tlv(tag, offset, pos, length);
-}
-
-/// Extracts the complete DER bytes (header + content) of the
-/// `subjectPublicKeyInfo` field from an X.509 certificate.
-///
-/// This is a TLV *skipper*, not an X.509 parser: DER is deterministic and
-/// RFC 5280 freezes the TBSCertificate field order, so only tag+length
-/// headers are read and fields are skipped without interpreting their
-/// contents. Any structural anomaly throws [SpkiParseException].
-Uint8List extractSpkiDer(Uint8List certificateDer) {
-  final cert = _readTlv(certificateDer, 0);
+/// Walks a certificate to its TBSCertificate fields. Any structural anomaly
+/// up to and including the SPKI throws [SpkiParseException].
+TbsFields readTbsFields(Uint8List certificateDer) {
+  final cert = readTlv(certificateDer, 0);
   if (cert.tag != _tagSequence) {
     throw SpkiParseException('certificate is not a SEQUENCE');
   }
-  final tbs = _readTlv(certificateDer, cert.contentStart);
+  final tbs = readTlv(certificateDer, cert.contentStart);
   if (tbs.tag != _tagSequence) {
     throw SpkiParseException('tbsCertificate is not a SEQUENCE');
   }
-  var next = _readTlv(certificateDer, tbs.contentStart);
+  int? version = 0;
+  var next = readTlv(certificateDer, tbs.contentStart);
   if (next.tag == _tagVersion) {
-    next = _readTlv(certificateDer, next.end);
+    version = _versionOf(certificateDer, next);
+    next = readTlv(certificateDer, next.end);
   }
   const expectedTags = [
     _tagInteger, // serialNumber
@@ -102,6 +77,7 @@ Uint8List extractSpkiDer(Uint8List certificateDer) {
     _tagSequence, // validity
     _tagSequence, // subject
   ];
+  final fields = <Tlv>[];
   for (final tag in expectedTags) {
     if (next.tag != tag) {
       throw SpkiParseException(
@@ -111,7 +87,8 @@ Uint8List extractSpkiDer(Uint8List certificateDer) {
     if (next.end > tbs.end) {
       throw SpkiParseException('field overruns TBSCertificate');
     }
-    next = _readTlv(certificateDer, next.end);
+    fields.add(next);
+    next = readTlv(certificateDer, next.end);
   }
   if (next.tag != _tagSequence) {
     throw SpkiParseException('subjectPublicKeyInfo is not a SEQUENCE');
@@ -119,9 +96,42 @@ Uint8List extractSpkiDer(Uint8List certificateDer) {
   if (next.end > tbs.end) {
     throw SpkiParseException('subjectPublicKeyInfo overruns TBSCertificate');
   }
-  return Uint8List.fromList(
-      Uint8List.sublistView(certificateDer, next.headerStart, next.end));
+  Uint8List view(Tlv t) =>
+      Uint8List.sublistView(certificateDer, t.headerStart, t.end);
+  return TbsFields(
+    version,
+    view(fields[2]),
+    view(fields[4]),
+    Uint8List.fromList(view(next)),
+    Uint8List.sublistView(certificateDer, next.end, tbs.end),
+  );
 }
+
+// The `[0]` field wraps an INTEGER. Read leniently: a malformed value
+// yields null instead of throwing, so extractSpkiDer keeps its behavior.
+int? _versionOf(Uint8List der, Tlv field) {
+  try {
+    final value = readTlv(der, field.contentStart);
+    if (value.tag != _tagInteger ||
+        value.contentLength != 1 ||
+        value.end != field.end) {
+      return null;
+    }
+    return der[value.contentStart];
+  } on SpkiParseException {
+    return null;
+  }
+}
+
+/// Extracts the complete DER bytes (header + content) of the
+/// `subjectPublicKeyInfo` field from an X.509 certificate.
+///
+/// This is a TLV *skipper*, not an X.509 parser: DER is deterministic and
+/// RFC 5280 freezes the TBSCertificate field order, so only tag+length
+/// headers are read and fields are skipped without interpreting their
+/// contents. Any structural anomaly throws [SpkiParseException].
+Uint8List extractSpkiDer(Uint8List certificateDer) =>
+    readTbsFields(certificateDer).spki;
 
 /// SHA-256 pin of the certificate's SPKI, formatted `sha256/<base64>`.
 String spkiPinOf(Uint8List certificateDer) {

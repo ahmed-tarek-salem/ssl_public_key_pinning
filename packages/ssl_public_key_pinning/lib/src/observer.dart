@@ -1,5 +1,16 @@
 /// The outcome kinds a pin check can produce.
-enum PinningEventType { accepted, pinMismatch, unpinnedHost, parseFailure }
+///
+/// Key-pinned hosts report [accepted] or a rejection. CA-pinned hosts
+/// report rejections only ([caMismatch]): the platform verifier accepts a
+/// chain that reaches a pinned CA without calling back into Dart.
+enum PinningEventType {
+  accepted,
+  pinMismatch,
+  caMismatch,
+  unpinnedHost,
+  proxyUnsupported,
+  parseFailure,
+}
 
 /// A pin-check outcome, delivered to the optional [PinningObserver] for
 /// logging/telemetry. The library itself never logs.
@@ -30,5 +41,5 @@ class PinningEvent {
 }
 
 /// Callback receiving every pin-check outcome. Must not throw; exceptions
-/// are swallowed so observers can never affect the handshake decision.
+/// are swallowed so observers can never affect the pinning decision.
 typedef PinningObserver = void Function(PinningEvent event);

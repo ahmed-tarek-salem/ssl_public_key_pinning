@@ -130,4 +130,79 @@ void main() {
     expect(p.lastRejectionFor('a.com'), isNotNull);
     expect(p.lastRejectionFor('a.com.'), isNotNull);
   });
+
+  test('a policy that pins nothing is rejected', () {
+    expect(() => PublicKeyPinning(), throwsArgumentError);
+    expect(
+        () => PublicKeyPinning(pins: {}, pinnedCas: {}), throwsArgumentError);
+  });
+
+  group('pinnedCas configuration', () {
+    final ca =
+        CaCertificate.pem(File('test/fixtures/ca.crt.pem').readAsStringSync());
+
+    test('pins is optional when pinnedCas is given', () {
+      final p = PublicKeyPinning(pinnedCas: {
+        'a.com': [ca],
+      });
+      expect(p.isPinned('a.com'), isTrue);
+      expect(p.isCaPinned('A.com.'), isTrue);
+    });
+
+    test('a key-pinned host is not CA-pinned', () {
+      final p = PublicKeyPinning(pins: {
+        'a.com': [correctPin],
+      });
+      expect(p.isCaPinned('a.com'), isFalse);
+    });
+
+    test('a host cannot be pinned by key and by CA', () {
+      expect(
+          () => PublicKeyPinning(pins: {
+                'A.com': [correctPin],
+              }, pinnedCas: {
+                'a.com.': [ca],
+              }),
+          throwsArgumentError);
+    });
+
+    test('an empty CA list is rejected', () {
+      expect(() => PublicKeyPinning(pinnedCas: {'a.com': []}),
+          throwsArgumentError);
+    });
+
+    test('the same host spelled twice is rejected', () {
+      expect(
+          () => PublicKeyPinning(pins: {
+                'a.com': [correctPin],
+                'A.COM.': [correctPin],
+              }),
+          throwsArgumentError);
+      expect(
+          () => PublicKeyPinning(pinnedCas: {
+                'a.com': [ca],
+                'a.com.': [ca],
+              }),
+          throwsArgumentError);
+    });
+
+    test('createCaPinnedHttpClient needs a CA-pinned host', () {
+      final p = PublicKeyPinning(pins: {
+        'a.com': [correctPin],
+      });
+      expect(() => p.createCaPinnedHttpClient('a.com'), throwsArgumentError);
+      expect(() => p.createCaPinnedHttpClient('b.com'), throwsArgumentError);
+    });
+
+    test('the key-pinned channel sends CA-pinned hosts to their own client',
+        () {
+      final events = <PinningEvent>[];
+      final p = PublicKeyPinning(pinnedCas: {
+        'a.com': [ca],
+      }, observer: events.add);
+      expect(p.checkDer(der, 'a.com', 443), isFalse);
+      expect(events.single.type, PinningEventType.unpinnedHost);
+      expect(events.single.message, contains('createCaPinnedHttpClient'));
+    });
+  });
 }

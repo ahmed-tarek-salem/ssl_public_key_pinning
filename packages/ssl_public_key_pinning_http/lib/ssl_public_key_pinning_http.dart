@@ -23,8 +23,9 @@ const _sensitiveHeaders = {
 };
 
 /// A routing [http.Client]: requests to pinned hosts go through a
-/// pin-enforcing channel (checked during the TLS handshake, fail-closed);
-/// all other requests go through [inner] with normal CA validation.
+/// pin-enforcing channel (key pins and CA pins, both checked before any
+/// request byte is sent, fail-closed); all other requests go through
+/// [inner] with normal CA validation.
 ///
 /// Redirects are followed manually so every hop is re-routed - a redirect
 /// can never move a request across the pin boundary unchecked.
@@ -39,7 +40,8 @@ class PublicKeyPinningClient extends http.BaseClient {
     this._pinning, {
     http.Client? inner,
     void Function(HttpClient)? configurePinnedClient,
-  }) : _inner = inner ?? http.Client() {
+  })  : _inner = inner ?? http.Client(),
+        _configure = configurePinnedClient {
     final pinnedIo = _pinning.createPinnedHttpClient();
     configurePinnedClient?.call(pinnedIo);
     _pinned = IOClient(pinnedIo);
@@ -47,10 +49,26 @@ class PublicKeyPinningClient extends http.BaseClient {
 
   final PublicKeyPinning _pinning;
   final http.Client _inner;
+  final void Function(HttpClient)? _configure;
   late final IOClient _pinned;
+  final Map<String, IOClient> _caChannels = {};
 
-  bool _usesPinnedChannel(Uri url) =>
-      url.scheme == 'https' && _pinning.isPinned(url.host);
+  // The pin-enforcing channel for a hop to [url], or null for [_inner].
+  // A pinned host is never reached in cleartext: that would be the same
+  // server with no pin check at all.
+  http.Client? _pinnedChannelFor(Uri url) {
+    if (!_pinning.isPinned(url.host)) return null;
+    if (url.scheme != 'https') {
+      throw PublicKeyPinningException(url.host,
+          reason: 'refusing ${url.scheme} to a pinned host');
+    }
+    if (!_pinning.isCaPinned(url.host)) return _pinned;
+    return _caChannels.putIfAbsent(_channelKey(url.host), () {
+      final io = _pinning.createCaPinnedHttpClient(url.host);
+      _configure?.call(io);
+      return IOClient(io);
+    });
+  }
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
@@ -95,10 +113,11 @@ class PublicKeyPinningClient extends http.BaseClient {
         ..followRedirects = false
         ..persistentConnection = request.persistentConnection;
 
-      final pinnedHop = _usesPinnedChannel(url);
+      final pinnedChannel = _pinnedChannelFor(url);
+      final pinnedHop = pinnedChannel != null;
       http.StreamedResponse response;
       try {
-        response = await (pinnedHop ? _pinned : _inner).send(hop);
+        response = await (pinnedChannel ?? _inner).send(hop);
       } on HandshakeException {
         if (!pinnedHop) rethrow; // a real CA failure, not a pinning one
         throw PublicKeyPinningException(url.host,
@@ -144,6 +163,12 @@ class PublicKeyPinningClient extends http.BaseClient {
     }
   }
 
+  // One channel per host, however it is spelled.
+  static String _channelKey(String host) {
+    final lower = host.toLowerCase();
+    return lower.endsWith('.') ? lower.substring(0, lower.length - 1) : lower;
+  }
+
   Uri _resolveRedirect(Uri from, String location) {
     final Uri next;
     try {
@@ -161,6 +186,9 @@ class PublicKeyPinningClient extends http.BaseClient {
   @override
   void close() {
     _pinned.close();
+    for (final channel in _caChannels.values) {
+      channel.close();
+    }
     _inner.close();
   }
 }

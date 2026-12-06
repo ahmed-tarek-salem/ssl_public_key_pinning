@@ -3,43 +3,41 @@ import 'dart:io';
 
 import 'spki_extractor.dart';
 
-/// Connects to [host]:[port], reads the leaf certificate presented during
-/// the handshake, and returns its `sha256/<b64>` SPKI pin. The handshake is
-/// deliberately aborted after the certificate is read - this is a
-/// measurement, not a trust decision, and no request is ever sent.
+/// Connects to [host]:[port], completes the TLS handshake, and returns the
+/// `sha256/<b64>` SPKI pin of the server's own certificate: the key the
+/// server proved it holds. No request is sent, and the connection is closed
+/// right away. This is a measurement, not a trust decision: any certificate
+/// chain is read.
 ///
-/// The probe uses the same TLS channel the pinned `HttpClient` uses, which
-/// matters: servers holding multiple certificates (RSA + ECDSA is common)
-/// choose per connection based on the client's TLS parameters, so a pin
-/// measured through a different stack (e.g. openssl) can differ from the
-/// one a Dart app will actually be shown.
+/// The probe goes through Dart's TLS stack, which matters for servers that
+/// hold more than one certificate (RSA and ECDSA, for example) and choose
+/// per connection: it reports the one a Dart app is shown.
 ///
 /// Verify the result out-of-band (from the server configuration you
 /// control): the network you measure from could itself be under attack.
 Future<String> fetchPinOf(String host, int port,
-    {Duration timeout = const Duration(seconds: 10)}) async {
-  String? observed;
-  final client = HttpClient(context: SecurityContext(withTrustedRoots: false))
-    ..connectionTimeout = timeout
-    ..badCertificateCallback = (cert, h, p) {
-      observed = spkiPinOf(cert.der);
-      return false; // measurement only - never complete the connection
-    };
-  try {
-    final request = await client
-        .getUrl(Uri(scheme: 'https', host: host, port: port, path: '/'))
-        .timeout(timeout);
-    await request.close();
-  } on HandshakeException {
-    // Expected: the callback aborts the handshake after reading the cert.
-  } on TimeoutException {
-    // Fall through to the null check below.
-  } finally {
-    client.close(force: true);
+    {Duration timeout = const Duration(seconds: 10)}) {
+  ConnectionTask<SecureSocket>? task;
+  Future<String> probe() async {
+    task = await SecureSocket.startConnect(host, port,
+        context: SecurityContext(withTrustedRoots: false),
+        onBadCertificate: (_) => true);
+    final socket = await task!.socket;
+    try {
+      final cert = socket.peerCertificate;
+      if (cert == null) {
+        throw const HandshakeException('could not read a certificate');
+      }
+      return spkiPinOf(cert.der);
+    } finally {
+      socket.destroy();
+    }
   }
-  final pin = observed;
-  if (pin == null) {
-    throw const HandshakeException('could not read a certificate');
-  }
-  return pin;
+
+  // The timeout covers the host lookup, the connection and the handshake.
+  return probe().timeout(timeout, onTimeout: () {
+    task?.cancel();
+    throw TimeoutException(
+        'no certificate from $host:$port within $timeout', timeout);
+  });
 }

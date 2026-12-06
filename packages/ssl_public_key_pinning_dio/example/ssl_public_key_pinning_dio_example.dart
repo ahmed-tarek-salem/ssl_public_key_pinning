@@ -18,7 +18,7 @@ Future<void> main() async {
       },
     ));
 
-  // Pinned host: verified against the SPKI pin during the handshake.
+  // Pinned host: verified against the SPKI pin before any request is sent.
   final pinned = await dio.get<String>('https://$host/zen');
   print('pinned $host -> HTTP ${pinned.statusCode}: ${pinned.data}');
 

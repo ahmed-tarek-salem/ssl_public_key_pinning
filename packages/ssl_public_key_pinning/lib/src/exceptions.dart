@@ -10,7 +10,7 @@ class SpkiParseException implements Exception {
 }
 
 /// Thrown by the client bindings when a request to a pinned host fails its
-/// TLS handshake. [reason] is best-effort detail from the most recent
+/// pin check. [reason] is best-effort detail from the most recent
 /// observer event for the host.
 class PublicKeyPinningException implements Exception {
   PublicKeyPinningException(this.host, {this.reason});

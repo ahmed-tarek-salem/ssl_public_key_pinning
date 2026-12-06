@@ -30,6 +30,21 @@ void main() {
         PublicKeyPinning(pins: {'localhost': localhostPins}),
         innerAdapter: inner ?? trustingAdapter());
 
+  CaCertificate caOf(String path) =>
+      CaCertificate.pem(File(path).readAsStringSync());
+
+  // Key pins for localhost, a CA pin for 127.0.0.1, and a default inner
+  // adapter that would reject the test CA: any success proves routing.
+  Dio mixedDio(String caPath, {void Function(HttpClient)? configure}) => Dio()
+    ..httpClientAdapter = PublicKeyPinningAdapter(
+        PublicKeyPinning(pins: {
+          'localhost': [correctPin],
+        }, pinnedCas: {
+          '127.0.0.1': [caOf(caPath)],
+        }),
+        innerAdapter: IOHttpClientAdapter(),
+        configurePinnedClient: configure);
+
   setUpAll(() async {
     pinnedServer = await TlsTestServer.start(
         certPemPath: 'test/fixtures/localhost_rsa2048.crt.pem',
@@ -208,13 +223,36 @@ void main() {
         ..write(req.headers.value('authorization') ?? 'none')
         ..close();
     });
-    final target = 'http://localhost:${plain.port}/echo-auth';
+    final target = 'http://127.0.0.1:${plain.port}/echo-auth';
     final dio = dioWith([correctPin]);
     final res = await dio.getUri<String>(
-        pinnedServer
-            .uri('localhost', '/redirect', {'code': '302', 'to': target}),
+        plainServer
+            .uri('127.0.0.1', '/redirect', {'code': '302', 'to': target}),
         options: Options(headers: {'authorization': 'Bearer x'}));
     expect(res.data, 'none');
+    dio.close();
+    await plain.close(force: true);
+  });
+
+  test('17b. plain http to a pinned host is refused, directly or by redirect',
+      () async {
+    final plain = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    var plainRequests = 0;
+    plain.listen((req) {
+      plainRequests++;
+      req.response.close();
+    });
+    final target = 'http://localhost:${plain.port}/x';
+    final dio = dioWith([correctPin]);
+    final refused = throwsA(isA<DioException>()
+        .having((e) => e.type, 'type', DioExceptionType.badCertificate)
+        .having((e) => e.error, 'error', isA<PublicKeyPinningException>()));
+    await expectLater(dio.getUri<String>(Uri.parse(target)), refused);
+    await expectLater(
+        dio.getUri<String>(pinnedServer
+            .uri('localhost', '/redirect', {'code': '302', 'to': target})),
+        refused);
+    expect(plainRequests, 0);
     dio.close();
     await plain.close(force: true);
   });
@@ -377,7 +415,109 @@ void main() {
     expect(res.statusCode, 307);
     dio.close();
   });
+
+  test('28. a CA-pinned host goes through its own CA channel', () async {
+    final dio = mixedDio(testCa.caCertPath);
+    final res = await dio.getUri<String>(plainServer.uri('127.0.0.1', '/ok'));
+    expect(res.data, 'ok');
+    dio.close();
+  });
+
+  test('29. a CA-pinned host served by another CA is a pinning failure',
+      () async {
+    final dio = mixedDio(testCa.otherCaCertPath);
+    await expectLater(
+        dio.getUri<String>(plainServer.uri('127.0.0.1', '/ok')),
+        throwsA(isA<DioException>()
+            .having((e) => e.type, 'type', DioExceptionType.badCertificate)
+            .having(
+                (e) => e.error,
+                'error',
+                isA<PublicKeyPinningException>().having(
+                    (p) => p.reason, 'reason', contains('caMismatch')))));
+    dio.close();
+  });
+
+  test('30. redirect from plain http to a CA-pinned host re-applies the pin',
+      () async {
+    final plain = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final target = plainServer.uri('127.0.0.1', '/ok').toString();
+    plain.listen((req) => req.response
+      ..statusCode = 302
+      ..headers.set('location', target)
+      ..close());
+    final from = Uri.parse('http://localhost:${plain.port}/');
+
+    Dio caOnly(String caPath) => Dio()
+      ..httpClientAdapter = PublicKeyPinningAdapter(
+          PublicKeyPinning(pinnedCas: {
+            '127.0.0.1': [caOf(caPath)],
+          }),
+          innerAdapter: IOHttpClientAdapter());
+
+    final bad = caOnly(testCa.otherCaCertPath);
+    await expectLater(
+        bad.getUri<String>(from),
+        throwsA(isA<DioException>().having(
+            (e) => e.error, 'error', isA<PublicKeyPinningException>())));
+    bad.close();
+
+    final good = caOnly(testCa.caCertPath);
+    expect((await good.getUri<String>(from)).data, 'ok');
+    good.close();
+    await plain.close(force: true);
+  });
+
+  test('31. key-pinned and CA-pinned hosts work side by side', () async {
+    final dio = mixedDio(testCa.caCertPath);
+    final target = plainServer.uri('127.0.0.1', '/ok').toString();
+    final res = await dio.getUri<String>(pinnedServer
+        .uri('localhost', '/redirect', {'code': '302', 'to': target}));
+    expect(res.data, 'ok');
+    dio.close();
+  });
+
+  test('32. configurePinnedClient also configures CA channels', () async {
+    var configured = 0;
+    final dio = mixedDio(testCa.caCertPath, configure: (_) => configured++);
+    await dio.getUri<String>(plainServer.uri('127.0.0.1', '/ok'));
+    await dio.getUri<String>(plainServer.uri('127.0.0.1', '/ok'));
+    expect(configured, 1, reason: 'one CA channel, created once and reused');
+    await dio.getUri<String>(pinnedServer.uri('localhost', '/ok'));
+    expect(configured, 2, reason: 'plus the key-pinned channel');
+    dio.close();
+  });
+
+  test('33. a key pin is checked against the server key, not a CA in the chain',
+      () async {
+    final chained = await TlsTestServer.start(
+        certPemPath: testCa.leafChainPath, keyPemPath: testCa.leafKeyPath);
+    Dio pinnedTo(String pin) => Dio()
+      ..httpClientAdapter = PublicKeyPinningAdapter(
+          PublicKeyPinning(pins: {
+            '127.0.0.1': [pin],
+          }),
+          innerAdapter: IOHttpClientAdapter());
+
+    final good = pinnedTo(pinOfPem(testCa.leafCertPath));
+    final res = await good.getUri<String>(chained.uri('127.0.0.1', '/ok'));
+    expect(res.data, 'ok');
+    good.close();
+
+    final bad = pinnedTo(caOf(testCa.caCertPath).pin);
+    await expectLater(
+        bad.getUri<String>(chained.uri('127.0.0.1', '/ok')),
+        throwsA(isA<DioException>().having(
+            (e) => e.error, 'error', isA<PublicKeyPinningException>())));
+    bad.close();
+    await chained.close();
+  });
 }
+
+String pinOfPem(String path) => spkiPinOf(base64.decode(File(path)
+    .readAsLinesSync()
+    .where((line) => !line.startsWith('-----'))
+    .join()));
 
 Future<bool> eventually(bool Function() condition) async {
   for (var i = 0; i < 100; i++) {
